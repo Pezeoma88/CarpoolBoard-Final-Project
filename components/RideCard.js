@@ -266,8 +266,7 @@ const styles = createThemedStyles(() => ({
     paddingHorizontal: spacing.md,
   },
   statusPillText: {
-    fontSize: 13,
-    fontWeight: '600',
+    ...typography.label,
     marginLeft: 6,
     flexShrink: 1,
     textAlign: 'center',

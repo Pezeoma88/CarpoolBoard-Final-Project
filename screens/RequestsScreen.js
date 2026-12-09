@@ -1,4 +1,4 @@
-import { Pressable, RefreshControl, ScrollView, Text, View } from 'react-native';
+import { ActivityIndicator, Pressable, RefreshControl, ScrollView, Text, View } from 'react-native';
 import Ionicons from '@react-native-vector-icons/ionicons';
 import AppButton from '../components/AppButton';
 import Avatar from '../components/Avatar';
@@ -181,7 +181,12 @@ export default function RequestsScreen({
     } else if (conversationsError !== '') {
       body = null;
     } else if (isConversationsLoading) {
-      body = <Text style={styles.emptyText}>Loading conversations…</Text>;
+      body = (
+        <View style={styles.inlineLoading} accessibilityRole="progressbar" accessibilityLabel="Loading conversations…">
+          <ActivityIndicator size="small" color={colors.primary} />
+          <Text style={[styles.emptyText, styles.inlineLoadingText]}>Loading conversations…</Text>
+        </View>
+      );
     } else {
       body = <Text style={styles.emptyText}>No conversations yet.</Text>;
     }
@@ -822,8 +827,17 @@ const styles = createThemedStyles(() => ({
   },
   emptyText: {
     ...typography.label,
-    color: colors.textFaint,
+    color: colors.textMuted,
     marginBottom: spacing.md,
+  },
+  inlineLoading: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: spacing.md,
+  },
+  inlineLoadingText: {
+    marginBottom: 0,
+    marginLeft: spacing.sm,
   },
   personRow: {
     flexDirection: 'row',
@@ -899,7 +913,7 @@ const styles = createThemedStyles(() => ({
   },
   finalText: {
     ...typography.caption,
-    color: colors.textFaint,
+    color: colors.textMuted,
     marginTop: spacing.sm,
   },
   actions: {

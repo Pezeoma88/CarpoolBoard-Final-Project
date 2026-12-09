@@ -1,5 +1,5 @@
 import { useRef } from 'react';
-import { StyleSheet, View } from 'react-native';
+import { Platform, StyleSheet, View } from 'react-native';
 import MapView, { Marker } from 'react-native-maps';
 import { isValidCoordinate, pickupKey } from '../lib/pickupLocations';
 import { colors, createThemedStyles, getColorScheme, radius, spacing } from '../theme/theme';
@@ -17,10 +17,13 @@ const PREVIEW_DELTA = 0.0025;
 // before the map has its size can be dropped, leaving a wide default view.
 // Keying the map by the pickup spot remounts it when the pickup changes, and
 // onMapReady re-applies the region in case the first one was missed.
+//
+// On web (the browser demo) react-native-maps has no map to draw, so
+// nothing is shown; Ride Details still names the pickup spot in text.
 export default function PickupMapPreview({ pickup, style }) {
   const mapRef = useRef(null);
 
-  if (!pickup || !isValidCoordinate(pickup.latitude, pickup.longitude)) {
+  if (Platform.OS === 'web' || !pickup || !isValidCoordinate(pickup.latitude, pickup.longitude)) {
     return null;
   }
 

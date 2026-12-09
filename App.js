@@ -11,19 +11,18 @@ import {
   VEHICLE_MAX_LENGTH,
   getDefaultDeparture,
 } from './lib/format';
-import { signOut } from './lib/auth';
+import { endUnfinishedPasswordReset, forgetUnfinishedPasswordReset, signOut } from './lib/auth';
 import {
   ACCOUNT_COLUMNS,
-  BOARD_PROFILE_COLUMNS,
   buildDriversFromRows,
   getBoardAvatarUrl,
   profileToAccount,
 } from './lib/board';
+import { fetchBoardData, isPermissionError } from './lib/boardLoader';
 import { AvatarError, pickAvatarImage, uploadAvatar } from './lib/avatar';
 import { isValidCoordinate } from './lib/pickupLocations';
 import {
   getReviewEligibility,
-  loadReviewData,
   submitDriverReview,
   toReviewDisplay,
 } from './lib/reviews';
@@ -158,7 +157,14 @@ function CarpoolBoard() {
   const [authNotice, setAuthNotice] = useState('');
   // True while a password reset has a recovery session but hasn't saved
   // the new password yet: the sign-in screen stays up until it's done.
-  const [isRecoveringPassword, setIsRecoveringPassword] = useState(false);
+  const [isRecoveringPassword, setIsRecoveringPasswordState] = useState(false);
+  // The same, readable from loadBoard right away (before a re-render), so a
+  // recovery session never loads the board.
+  const isRecoveringPasswordRef = useRef(false);
+  const setIsRecoveringPassword = useCallback((value) => {
+    isRecoveringPasswordRef.current = value === true;
+    setIsRecoveringPasswordState(value === true);
+  }, []);
   // Whether the signed-in person's profile failed to load (e.g. offline at
   // launch), and a counter that Try Again bumps to load it again.
   const [profileLoadFailed, setProfileLoadFailed] = useState(false);
@@ -443,79 +449,27 @@ function CarpoolBoard() {
   // Loads the whole board from Supabase: rides, their pending/accepted
   // requests, and the profiles those rows point at. On failure the rides
   // already on screen are kept and an error message is shown instead.
+  //
+  // Everything on the board is for signed-in users only (RLS and table
+  // grants), so it only loads for a signed-in person with a live session,
+  // never during a password reset, and a load overtaken by a sign-out (or a
+  // different sign-in) is dropped without querying further or showing an
+  // error. See lib/boardLoader.js for why (Postgres error 42501).
   const loadBoard = useCallback(async () => {
-    // Everything on the board is for signed-in users only (RLS), so there's
-    // nothing to load while signed out.
-    if (!currentUserIdRef.current) {
+    const myProfileId = currentUserIdRef.current;
+    if (!myProfileId || isRecoveringPasswordRef.current) {
       setIsBoardLoading(false);
       return false;
     }
+    const isCurrent = () =>
+      currentUserIdRef.current === myProfileId && !isRecoveringPasswordRef.current;
     try {
-      const { data: rideRows, error: ridesError } = await supabase
-        .from('rides')
-        .select(
-          'id, driver_id, destination, departure_at, seat_count, created_at, pickup_lat, pickup_lng, pickup_label, destination_lat, destination_lng, destination_label'
-        )
-        .order('created_at', { ascending: true })
-        .order('id', { ascending: true });
-      if (ridesError) throw ridesError;
-
-      const { data: requestRows, error: requestsError } = await supabase
-        .from('ride_requests')
-        .select('id, ride_id, rider_id, reason, status, created_at')
-        .in('status', ['pending', 'accepted'])
-        .order('created_at', { ascending: true });
-      if (requestsError) throw requestsError;
-
-      // Reviews are an add-on: if they can't be loaded, the board still
-      // loads and screens show that reviews are unavailable.
-      const myProfileId = currentUserIdRef.current;
-      let reviewData = null;
-      try {
-        reviewData = await loadReviewData({
-          driverIds: rideRows.map((ride) => ride.driver_id),
-          myProfileId,
-        });
-      } catch (error) {
-        console.warn('CarpoolBoard: failed to load driver reviews', error);
+      const result = await fetchBoardData({ myProfileId, isCurrent });
+      if (result.kind !== 'ok') {
+        return false;
       }
-
-      const profileIds = [
-        ...new Set([
-          ...rideRows.map((ride) => ride.driver_id),
-          ...requestRows.map((req) => req.rider_id),
-          // Review authors, so reviews can show who wrote them.
-          ...(reviewData ? reviewData.reviewRows.map((row) => row.rider_id) : []),
-        ]),
-      ];
-      let profileMap = {};
-      if (profileIds.length > 0) {
-        // Only what the board shows (name + photo): other people's emails
-        // aren't needed.
-        const { data: profileRows, error: profilesError } = await supabase
-          .from('profiles')
-          .select(BOARD_PROFILE_COLUMNS)
-          .in('id', profileIds);
-        if (profilesError) throw profilesError;
-        profileMap = Object.fromEntries(profileRows.map((row) => [row.id, row]));
-      }
-
-      // The signed-in person's own requests, including denied/cancelled.
-      let myRows = [];
-      if (myProfileId) {
-        const { data: myRequestData, error: myRequestsError } = await supabase
-          .from('ride_requests')
-          .select('id, ride_id, rider_id, reason, status, created_at')
-          .eq('rider_id', myProfileId)
-          .order('created_at', { ascending: false });
-        if (myRequestsError) throw myRequestsError;
-        myRows = myRequestData;
-      }
-      // Skip if someone else signed in (or out) while this was loading.
-      if (currentUserIdRef.current === myProfileId) {
-        setMyRequestRows(myRows);
-      }
-
+      const { rideRows, requestRows, profileMap, myRequestRows: myRows, reviewData } = result;
+      setMyRequestRows(myRows);
       setProfilesById(profileMap);
       setActiveRequestRows(requestRows);
       setReviewRows(reviewData ? reviewData.reviewRows : null);
@@ -531,7 +485,12 @@ function CarpoolBoard() {
       setBoardError('');
       return true;
     } catch (error) {
-      console.warn('CarpoolBoard: failed to load board from Supabase', error);
+      console.warn(
+        `CarpoolBoard: failed to load board from Supabase${
+          isPermissionError(error) ? ' (permission denied while signed in)' : ''
+        }`,
+        error
+      );
       setBoardError("Couldn't load rides from the server. Pull down to try again.");
       return false;
     } finally {
@@ -569,6 +528,11 @@ function CarpoolBoard() {
     }
     if (authUser === null) {
       clearSignedInState();
+      // No session, so no recovery session either: forget a reset that
+      // never got one (e.g. the app was closed while its code was checked).
+      if (!isRecoveringPasswordRef.current) {
+        forgetUnfinishedPasswordReset();
+      }
       return undefined;
     }
     if (currentUserIdRef.current === authUser.id) {
@@ -579,6 +543,25 @@ function CarpoolBoard() {
     let isStale = false;
     setProfileLoadFailed(false);
     (async () => {
+      if (isNewAccountRef.current === null) {
+        // Restored at launch: if it's a password reset's recovery session
+        // (the app was closed mid-reset), sign it out instead of opening
+        // the app with it.
+        const endedReset = await endUnfinishedPasswordReset({
+          isRestoredSession: true,
+          isRecoveringNow: isRecoveringPasswordRef.current,
+        });
+        if (endedReset) {
+          setAuthNotice(
+            'Your password reset wasn’t finished, so you’ve been signed out. Sign in, or reset your password again.'
+          );
+          return;
+        }
+        if (isStale) return;
+      } else if (!isRecoveringPasswordRef.current) {
+        // A sign-in typed this launch: no reset is under way.
+        forgetUnfinishedPasswordReset();
+      }
       const { data, error } = await supabase
         .from('profiles')
         .select(ACCOUNT_COLUMNS)

@@ -9,7 +9,8 @@
 //   S   the setting: a working switch, saved and read back after a restart,
 //       only in Accessibility Mode
 //   O   selected-control outlines and status-colored borders
-//   M   the map: diamond outlines, ride pins vs diamonds, "full" labels
+//   M   the map: ride marker colors and outlines, "full" labels, no
+//       suggested-spot diamonds
 //   X   together with Extra Large Text, Reduce Motion, Simplified Interface
 //
 // The WCAG formula and the expected palette values are written out here
@@ -58,7 +59,7 @@ jest.mock('@react-native-vector-icons/ionicons', () => {
 });
 
 // Records each marker's props by accessibility label, and draws custom
-// marker views (the diamonds) so their styles can be checked.
+// marker views (the ride markers) so their styles can be checked.
 let mockMarkers = {};
 jest.mock('react-native-maps', () => {
   const React = require('react');
@@ -221,8 +222,13 @@ function pairsFor(p, scheme) {
     ['switch track (on)', p.primary, p.surface, UI],
     ['selected segment outline', p.text, p.surfaceSunken, UI],
     ...['primary', 'pending', 'danger', 'success'].map((token) => [`${token} status border`, p[token], p.surface, UI]),
-    // Map: the diamond's outline against the tiles around it.
-    ...MAP_TILES[scheme].map((tile) => [`diamond outline on map ${tile}`, p.markerOutline, tile, UI]),
+    // Map: each ride marker's outline and the gray "full" fill against the
+    // tiles around them, and the car/count drawn on every marker color.
+    ...MAP_TILES[scheme].flatMap((tile) => [
+      [`marker outline on map ${tile}`, p.markerOutline, tile, UI],
+      [`full marker on map ${tile}`, p.markerFull, tile, UI],
+    ]),
+    ...['primary', 'rider', 'markerFull'].map((token) => [`marker label on ${token}`, p.textOnAccent, p[token], TEXT]),
   ];
 }
 
@@ -236,8 +242,10 @@ describe.each(['light', 'dark'])('C: %s High Contrast meets WCAG AA', (scheme) =
 // --- N: the normal palettes stay the same ------------------------------------
 
 describe('N: normal palettes are unchanged', () => {
-  // The Prototype 8 values, written out. `suggested` and `markerOutline` are
-  // new names for what the map already drew (amber, white/navy).
+  // The Prototype 8 values, written out, except the map colors from the
+  // final submission: `markerFull` (the gray of a full ride's marker) and
+  // `markerOutline` (white around every ride marker, in Light and Dark).
+  // The amber `suggested` color went with the suggested-spot diamonds.
   const LIGHT = {
     bg: '#FFFFFF', surface: '#FFFFFF', surfaceRaised: '#F8FAFC', surfaceSunken: '#F1F5F9',
     border: '#E5E7EB', borderStrong: '#D1D5DB', text: '#111827', textMuted: '#64748B',
@@ -247,7 +255,7 @@ describe('N: normal palettes are unchanged', () => {
     rider: '#0D9488', riderSoft: '#F0FDFA', riderPressed: '#0F766E', riderBorder: '#99F6E4',
     success: '#16A34A', successSoft: '#F0FDF4', pending: '#B45309', pendingSoft: '#FFFBEB',
     danger: '#DC2626', dangerSoft: '#FEF2F2', dangerPressed: '#FEE2E2', muted: '#E5E7EB',
-    star: '#F59E0B', mutedSoft: '#F1F5F9', suggested: '#B45309', markerOutline: '#FFFFFF',
+    star: '#F59E0B', mutedSoft: '#F1F5F9', markerFull: '#6B7280', markerOutline: '#FFFFFF',
   };
   const DARK = {
     bg: '#0F172A', surface: '#16213E', surfaceRaised: '#1E2B4D', surfaceSunken: '#0B1222',
@@ -258,7 +266,7 @@ describe('N: normal palettes are unchanged', () => {
     rider: '#10A090', riderSoft: '#123A45', riderPressed: '#0D857A', riderBorder: '#1C6B66',
     success: '#4ADE80', successSoft: '#123726', pending: '#FBBF24', pendingSoft: '#3A2F12',
     danger: '#F87171', dangerSoft: '#3D1C2A', dangerPressed: '#4A2233', muted: '#2A3A5E',
-    star: '#FBBF24', mutedSoft: '#1E2B4D', suggested: '#FBBF24', markerOutline: '#16213E',
+    star: '#FBBF24', mutedSoft: '#1E2B4D', markerFull: '#64748B', markerOutline: '#FFFFFF',
   };
 
   test('N-01: Light and Dark keep their exact values', () => {
@@ -484,43 +492,37 @@ async function renderMap(drivers) {
   );
 }
 
-const suggestedLabels = () => Object.keys(mockMarkers).filter((label) => label.startsWith('Suggested spot, '));
+const badgeOf = (state) => flat(screen.getByTestId(`ride-marker-${state}`).children[0]);
 
 describe('M: map markers', () => {
   test.each([
-    ['light', '#D97706', '#000000'],
-    ['dark', '#FBBF24', '#FFFFFF'],
-  ])('M-01: %s High Contrast: amber diamonds with a visible outline, all 9 still there', async (scheme, fill, outline) => {
+    ['light', '#1D4ED8', '#4B5563', '#0F766E', '#000000'],
+    ['dark', '#7DB3FF', '#B7C2D4', '#5EEAD4', '#FFFFFF'],
+  ])('M-01: %s High Contrast: blue, gray and teal markers with a visible outline', async (scheme, open, full, selected, outline) => {
     applyColorScheme(scheme);
     applyHighContrast(true);
-    await renderMap([]);
+    await renderMap([mapRide('a', FONDREN, 2), mapRide('b', MOODY, 0)]);
+    expect(badgeOf('available')).toMatchObject({ backgroundColor: open, borderColor: outline, borderWidth: 2 });
+    expect(badgeOf('full')).toMatchObject({ backgroundColor: full, borderColor: outline, borderWidth: 2 });
 
-    expect(suggestedLabels()).toHaveLength(9);
-    // 9 map markers plus the one in the map key.
-    const diamonds = screen.getAllByTestId('suggested-diamond');
-    expect(diamonds).toHaveLength(10);
-    for (const diamond of diamonds) {
-      expect(flat(diamond)).toMatchObject({ backgroundColor: fill, borderColor: outline, borderWidth: 2 });
-    }
+    await fireEvent.press(screen.getByRole('button', { name: 'Fondren Library: 1 ride' }));
+    expect(badgeOf('selected')).toMatchObject({ backgroundColor: selected, borderColor: outline });
   });
 
-  test('M-02: normal colors draw the diamond exactly as before', async () => {
-    await renderMap([]);
-    expect(flat(screen.getAllByTestId('suggested-diamond')[0])).toMatchObject({
-      backgroundColor: '#B45309',
-      borderColor: '#FFFFFF',
-    });
+  test('M-02: normal Light colors: blue open, gray full, white outline', async () => {
+    await renderMap([mapRide('a', FONDREN, 2), mapRide('b', MOODY, 0)]);
+    expect(badgeOf('available')).toMatchObject({ backgroundColor: '#2563EB', borderColor: '#FFFFFF' });
+    expect(badgeOf('full')).toMatchObject({ backgroundColor: '#6B7280', borderColor: '#FFFFFF' });
   });
 
-  test('M-03: ride pins stay native pins, diamonds stay custom views', async () => {
+  test('M-03: ride markers are custom views (not hue-only native pins) and no diamonds are drawn', async () => {
     applyHighContrast(true);
     await renderMap([mapRide('a', FONDREN, 2)]);
     const ride = mockMarkers['Fondren Library: 1 ride'];
-    const suggested = mockMarkers['Suggested spot, Dallas Hall. No rides posted here.'];
-    expect(ride.hasCustomView).toBe(false);
-    expect(ride.pinColor).toBe('#1D4ED8');
-    expect(suggested.hasCustomView).toBe(true);
-    expect(suggested.pinColor).toBeUndefined();
+    expect(ride.hasCustomView).toBe(true);
+    expect(ride.pinColor).toBeUndefined();
+    expect(screen.queryAllByTestId('suggested-diamond')).toHaveLength(0);
+    expect(Object.keys(mockMarkers)).toEqual(['Fondren Library: 1 ride']);
   });
 
   test('M-04: a spot where every ride is full says "full"; others don’t', async () => {

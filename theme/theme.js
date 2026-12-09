@@ -72,8 +72,10 @@ const lightColors = {
   star: '#F59E0B', // rating stars
   mutedSoft: '#F1F5F9',
 
-  // Map: the suggested-meeting-spot diamond and the outline around it
-  suggested: '#B45309',
+  // Map: the gray of a full ride's marker (white text stays above 4.5:1)
+  // and the outline drawn around every ride marker so it stands out on the
+  // map tiles.
+  markerFull: '#6B7280',
   markerOutline: '#FFFFFF',
 };
 
@@ -124,8 +126,8 @@ const darkColors = {
   mutedSoft: '#1E2B4D',
 
   // Map
-  suggested: '#FBBF24',
-  markerOutline: '#16213E',
+  markerFull: '#64748B',
+  markerOutline: '#FFFFFF',
 };
 
 // Light High Contrast: black text, mid-gray borders that read as edges
@@ -168,8 +170,8 @@ const lightHighContrastColors = {
   star: '#B45309',
   mutedSoft: '#E5E7EB',
 
-  // Map: still amber, now with a black outline so it stands out on the tiles.
-  suggested: '#D97706',
+  // Map: a darker gray, and a black outline so markers stand out on the tiles.
+  markerFull: '#4B5563',
   markerOutline: '#000000',
 };
 
@@ -214,8 +216,9 @@ const darkHighContrastColors = {
   star: '#FCD34D',
   mutedSoft: '#151D30',
 
-  // Map: amber with a white outline.
-  suggested: '#FBBF24',
+  // Map: a light gray (black text on it, like every accent here) with a
+  // white outline.
+  markerFull: '#B7C2D4',
   markerOutline: '#FFFFFF',
 };
 

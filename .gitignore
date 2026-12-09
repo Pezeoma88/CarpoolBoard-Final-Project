@@ -46,3 +46,7 @@ backup*.sql
 # Generated test reports
 test-results/
 coverage/
+
+# Local Claude Code tooling (skills and their lock file), not app code
+.claude/
+skills-lock.json

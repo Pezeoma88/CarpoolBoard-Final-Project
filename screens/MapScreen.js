@@ -1,14 +1,22 @@
 import { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import MapView, { Marker, Polyline } from 'react-native-maps';
 import Ionicons from '@react-native-vector-icons/ionicons';
 import AppButton from '../components/AppButton';
 import Avatar from '../components/Avatar';
 import Badge from '../components/Badge';
 import Notice from '../components/Notice';
+import RideSpotMarker, { RIDE_MARKER_HEIGHT, markerColorFor } from '../components/RideSpotMarker';
 import RouteLine from '../components/RouteLine';
 import ScreenHeader from '../components/ScreenHeader';
-import { PICKUP_LOCATIONS, SMU_MAP_REGION, isSamePickup, pickupKey } from '../lib/pickupLocations';
+import { SMU_MAP_REGION, isSamePickup } from '../lib/pickupLocations';
+import {
+  countOffMapRides,
+  getSpotMarkerState,
+  groupRidesBySpot,
+  regionRevealingMarker,
+  spotAccessibilityLabel,
+} from '../lib/mapMarkers';
 import { MAP_MAX_ZOOM_LEVEL, ZOOM_IN_FACTOR, ZOOM_OUT_FACTOR, zoomRegion } from '../lib/mapZoom';
 import {
   fetchDrivingRoute,
@@ -22,16 +30,23 @@ import {
   createThemedStyles,
   getColorScheme,
   gutter,
-  isHighContrast,
   radius,
   shadow,
   spacing,
   typography,
 } from '../theme/theme';
 
-// Map tab: the rides on the board, shown as pins at their pickup spots
-// around the SMU campus. Rides leaving from the same spot share one pin;
-// tapping it lists them, each with a button to open its Ride Details.
+// Map tab: the rides on the board, shown as markers at their pickup spots
+// around the SMU campus. Rides leaving from the same spot share one marker;
+// tapping it opens a card listing them, each with a button to open its Ride
+// Details. Markers are blue while a ride there has a seat, gray when every
+// ride there is full, and teal for the selected spot (lib/mapMarkers.js,
+// components/RideSpotMarker.js). The selected marker is drawn above the
+// others, and the map pans, when needed, so the card never hides it.
+//
+// Only posted rides are drawn. The preset campus landmarks are offered in
+// the ride form, not drawn here, so nothing on the map looks like a ride
+// that doesn't exist.
 //
 // The map only shows where RIDES leave from. It never asks for, or shows,
 // the user's own location. A ride with no pickup spot isn't on the map (it
@@ -44,28 +59,19 @@ import {
 // driving directions, with no drive time. Destinations are only ever the
 // preset the driver picked: nothing is worked out from the typed text.
 //
-// Suggested meeting spots (Prototype 10, from Project 8 user testing): so
-// the map isn't empty when few rides are posted, the preset pickup
-// landmarks (lib/pickupLocations.js) that have NO ride are drawn as amber
-// diamond markers, unlike the teardrop ride pins, so they can be told apart
-// without relying on color. They are not rides and not official SMU pickup
-// areas, and every label says so. Once a ride is posted at a landmark, its
-// ride pin replaces the suggestion. They are hidden in route view. A
-// collapsible list (collapsed by default) gives screen readers a reliable
-// way to reach each one, since native map markers can be hard to focus.
+// Web (the browser demo): react-native-maps has no web map, so the spots
+// are listed instead, with the same colors, cards and buttons.
 
 // How long the route card is assumed to be until it has been measured.
 const ROUTE_CARD_HEIGHT_GUESS = 300;
-// Width and height of each round zoom control.
-const ZOOM_BUTTON_SIZE = 40;
-// Side of the square that is turned 45° into a suggested-spot diamond.
-const SUGGESTED_DIAMOND_SIZE = 16;
-// How long a newly drawn suggested marker keeps redrawing its custom view.
-// After that it is a still image, which is much cheaper on Android, but
-// stopping right away can leave it blank there.
-const SUGGESTED_MARKER_DRAW_MS = 500;
-// Screen-reader text shared by each suggested marker and its list row.
-const suggestedSpotLabel = (label) => `Suggested spot, ${label}. No rides posted here.`;
+// How tall a ride card is assumed to be until it has been measured.
+const PREVIEW_CARD_HEIGHT_GUESS = 260;
+// A newly measured card this much taller or shorter re-checks the marker.
+const CARD_HEIGHT_TOLERANCE = 24;
+// Width and height of each round map control.
+const CONTROL_SIZE = 40;
+// The most of the map a card may cover, so some map always shows above it.
+const CARD_MAX_SHARE = 0.6;
 
 export default function MapScreen({
   drivers,
@@ -76,10 +82,11 @@ export default function MapScreen({
   onOpenRide,
   onGoHome,
 }) {
-  // The key of the selected spot (a ride spot or a suggested spot), or null.
+  // The browser demo has no native map (read per render, so tests can
+  // switch platforms).
+  const isWeb = Platform.OS === 'web';
+  // The key of the selected spot, or null.
   const [selectedSpotKey, setSelectedSpotKey] = useState(null);
-  // Whether the list of suggested spots is open. Collapsed by default.
-  const [isSuggestedListOpen, setIsSuggestedListOpen] = useState(false);
   // With Reduce Motion the map jumps to its new view instead of gliding.
   const reduceMotion = useReduceMotion();
   const zoomMs = reduceMotion ? 0 : 250;
@@ -93,41 +100,25 @@ export default function MapScreen({
   // says which lookup it answers, so an old answer is never shown for a
   // different ride.
   const [routeResult, setRouteResult] = useState(null);
+  // The map area's size, once laid out ({ width, height }; 0 until then).
+  const [mapSize, setMapSize] = useState({ width: 0, height: 0 });
   const mapRef = useRef(null);
   const routeCardHeightRef = useRef(ROUTE_CARD_HEIGHT_GUESS);
+  const previewCardHeightRef = useRef(PREVIEW_CARD_HEIGHT_GUESS);
+  // The card height the last reveal was worked out with.
+  const revealedForHeightRef = useRef(null);
+  // How much of the top of the map the status notes and the key cover.
+  const topInsetRef = useRef(0);
   // The map's latest visible region, so the zoom buttons start from wherever
   // the user has pinched or panned to. Updated when the map reports a
-  // finished move, and right away when a zoom button asks for a new region
+  // finished move, and right away when a control asks for a new region
   // (so quick repeated taps build on each other).
   const regionRef = useRef(SMU_MAP_REGION);
 
-  // Group the rides that have a pickup into one entry per spot.
-  const spots = [];
-  for (const ride of drivers) {
-    if (!ride.pickup) continue;
-    const key = pickupKey(ride.pickup);
-    let spot = spots.find((s) => s.key === key);
-    if (!spot) {
-      spot = { key, label: ride.pickup.label, coordinate: ride.pickup, rides: [] };
-      spots.push(spot);
-    }
-    spot.rides.push(ride);
-  }
-  const offMapCount = drivers.filter((ride) => !ride.pickup).length;
+  const spots = groupRidesBySpot(drivers);
+  const offMapCount = countOffMapRides(drivers);
   // null again if the selected spot's last ride was cancelled.
   const selectedSpot = spots.find((spot) => spot.key === selectedSpotKey) || null;
-  // The preset landmarks with no ride leaving from them. A landmark drops
-  // out of this list as soon as a ride is posted there, so a suggested
-  // marker and a ride pin are never drawn at the same spot.
-  const suggestedSpots = PICKUP_LOCATIONS.map((place) => ({
-    key: pickupKey(place),
-    label: place.label,
-    coordinate: { latitude: place.latitude, longitude: place.longitude },
-  })).filter((place) => !spots.some((spot) => spot.key === place.key));
-  // null again if a ride was posted at the selected suggestion (its ride
-  // preview then shows instead, since the keys match).
-  const selectedSuggestion =
-    suggestedSpots.find((place) => place.key === selectedSpotKey) || null;
   const isFirstLoad = isBoardLoading && drivers.length === 0;
 
   // The ride whose route is showing. null again if it was cancelled, or
@@ -197,9 +188,35 @@ export default function MapScreen({
     return map && typeof map.animateToRegion === 'function' ? map : null;
   }
 
+  // Pans (never zooms) so the spot's marker shows above the ride card. Does
+  // nothing when it is already visible or the map hasn't been measured.
+  function revealSpot(spot, cardHeight) {
+    revealedForHeightRef.current = cardHeight;
+    const map = readyMap();
+    if (!map || !spot) return;
+    const next = regionRevealingMarker({
+      region: regionRef.current,
+      coordinate: spot.coordinate,
+      mapWidth: mapSize.width,
+      mapHeight: mapSize.height,
+      cardHeight: cardHeight + spacing.md,
+      markerHeight: RIDE_MARKER_HEIGHT,
+      topInset: topInsetRef.current,
+      sideInset: CONTROL_SIZE,
+    });
+    if (!next) return;
+    regionRef.current = next;
+    map.animateToRegion(next, recenterMs);
+  }
+
+  function handleSelectSpot(spot) {
+    setSelectedSpotKey(spot.key);
+    revealSpot(spot, previewCardHeightRef.current);
+  }
+
   // Zoom in / Zoom out: same center, smaller or larger visible area, kept
   // within the limits in lib/mapZoom.js. Only the map moves: the selected
-  // pin, the preview card and the route view are left as they are.
+  // marker, the ride card and the route view are left as they are.
   function handleZoom(factor) {
     const map = readyMap();
     if (!map) return;
@@ -226,32 +243,59 @@ export default function MapScreen({
     map.animateToRegion(SMU_MAP_REGION, recenterMs);
   }
 
-  // From the suggested-spots list: select the spot and move the map to it,
-  // keeping the current zoom. The list stays open so a screen reader's
-  // focus stays on the row that was pressed.
-  function handleShowSuggestion(place) {
-    setSelectedSpotKey(place.key);
-    const map = readyMap();
-    if (!map) return;
-    const next = { ...regionRef.current, ...place.coordinate };
-    regionRef.current = next;
-    map.animateToRegion(next, recenterMs);
-  }
-
-  // Back to browsing: the pin the route was opened from is still selected.
+  // Back to browsing: the spot the route was opened from is still selected.
   function handleCloseRoute() {
     setRouteRideId(null);
     if (mapRef.current) {
+      regionRef.current = SMU_MAP_REGION;
       mapRef.current.animateToRegion(SMU_MAP_REGION, recenterMs);
     }
   }
+
+  const showKey = !routeRide && !isFirstLoad && spots.length > 0;
+  const showEmpty = !routeRide && !isFirstLoad && spots.length === 0;
+  // Keeps every card short enough to leave some map showing above it.
+  const cardMaxHeight = mapSize.height > 0 ? mapSize.height * CARD_MAX_SHARE : undefined;
+
+  // Status note and map key. Over the top left of the map, stopping short
+  // of the controls on the right; above the list on web.
+  const statusOverlay = (
+    <View
+      style={[styles.topOverlay, isWeb && styles.topOverlayWeb]}
+      pointerEvents="box-none"
+      onLayout={(event) => {
+        const { y, height } = event.nativeEvent.layout;
+        topInsetRef.current = height > 0 ? y + height + spacing.sm : 0;
+      }}
+    >
+      {routeRide ? null : isFirstLoad ? (
+        <View style={styles.pill}>
+          <ActivityIndicator size="small" color={colors.primary} />
+          <Text style={styles.pillText}>Loading rides…</Text>
+        </View>
+      ) : spots.length > 0 && offMapCount > 0 ? (
+        <View style={styles.pill}>
+          <Ionicons name="information-circle" size={16} color={colors.textMuted} />
+          <Text style={styles.pillText}>
+            {offMapCount} more ride{offMapCount === 1 ? '' : 's'} without a pickup spot on Home
+          </Text>
+        </View>
+      ) : null}
+
+      {showKey && <MapKey />}
+    </View>
+  );
 
   return (
     <View style={styles.screen}>
       <ScreenHeader
         title="Map"
         subtitle={
-          routeRide ? 'Showing one ride’s route' : 'Tap a pin to see rides leaving from there'
+          routeRide
+            ? 'Showing one ride’s route'
+            : isWeb
+              ? 'Pickup spots with posted rides'
+              : 'Tap a marker to see rides leaving from there'
         }
         right={
           <AppButton
@@ -271,268 +315,215 @@ export default function MapScreen({
         </View>
       )}
 
-      <View style={styles.mapWrap}>
-        <MapView
-          ref={mapRef}
-          style={StyleSheet.absoluteFill}
-          initialRegion={SMU_MAP_REGION}
-          userInterfaceStyle={getColorScheme()}
-          showsUserLocation={false}
-          toolbarEnabled={false}
-          // Stops route framing (and pinching) from zooming in closer than
-          // the Zoom in button can. No minimum is set, so the user can still
-          // pinch out as far as they like and use Re-center to come back.
-          maxZoomLevel={MAP_MAX_ZOOM_LEVEL}
-          onRegionChangeComplete={(region) => {
-            regionRef.current = region;
-          }}
-          onPress={(event) => {
-            // Tapping the map itself (not a pin) closes the preview.
-            // The route view is only closed with its own Close buttons.
-            if (event.nativeEvent.action !== 'marker-press' && !routeRide) {
-              setSelectedSpotKey(null);
-            }
-          }}
-        >
-          {/* Route view: only this ride's two pins and the line between
-              them. The other pickup pins come back when it closes. */}
-          {routeRide && (
-            <Marker
-              key="route-pickup"
-              coordinate={routeRide.pickup}
-              pinColor={colors.rider}
-              title={routeRide.pickup.label}
-              description="Pickup"
-              accessibilityLabel={`Pickup: ${routeRide.pickup.label}`}
-            />
-          )}
-          {routeRide && (
-            <Marker
-              key="route-destination"
-              coordinate={routeRide.destinationPoint}
-              pinColor={colors.success}
-              title={routeRide.destinationPoint.label}
-              description="Destination"
-              accessibilityLabel={`Destination: ${routeRide.destinationPoint.label}`}
-            />
-          )}
-          {routeRide && route.status === 'road' && (
-            <Polyline
-              coordinates={route.coordinates}
-              strokeColor={colors.primary}
-              strokeWidth={5}
-              lineCap="round"
-              lineJoin="round"
-            />
-          )}
-          {/* Straight-line fallback: thin, pale and dashed so it can't be
-              mistaken for the solid blue road route. */}
-          {routeRide && route.status === 'unavailable' && (
-            <Polyline
-              coordinates={[routeRide.pickup, routeRide.destinationPoint]}
-              strokeColor={colors.text}
-              strokeWidth={3}
-              lineDashPattern={[10, 10]}
-            />
-          )}
-
-          {/* Suggested meeting spots: drawn before (and below) the ride
-              pins, and only while browsing. */}
-          {!routeRide &&
-            suggestedSpots.map((place) => (
-              <SuggestedSpotMarker
-                // Selection and outline color are in the key so the frozen
-                // marker image is redrawn when either changes.
-                key={`suggested-${place.key}-${place.key === selectedSpotKey ? 'on' : 'off'}-${colors.markerOutline}`}
-                place={place}
-                isSelected={place.key === selectedSpotKey}
-                onPress={() => setSelectedSpotKey(place.key)}
-              />
-            ))}
-
-          {!routeRide && spots.map((spot) => {
-            const isSelected = spot.key === selectedSpotKey;
-            const allFull = spot.rides.every((ride) => ride.seats === 0);
-            const pinColor = isSelected ? colors.rider : allFull ? colors.textFaint : colors.primary;
-            return (
+      <View
+        style={styles.mapWrap}
+        testID="map-area"
+        onLayout={(event) => {
+          const { width, height } = event.nativeEvent.layout;
+          setMapSize((current) =>
+            current.width === width && current.height === height ? current : { width, height }
+          );
+        }}
+      >
+        {isWeb && statusOverlay}
+        {isWeb ? (
+          <WebSpotList
+            spots={spots}
+            selectedSpotKey={routeRide ? null : selectedSpotKey}
+            onSelect={handleSelectSpot}
+            hidden={routeRide !== null || isFirstLoad || spots.length === 0}
+          />
+        ) : (
+          <MapView
+            ref={mapRef}
+            style={StyleSheet.absoluteFill}
+            initialRegion={SMU_MAP_REGION}
+            userInterfaceStyle={getColorScheme()}
+            showsUserLocation={false}
+            toolbarEnabled={false}
+            // The screen decides when to pan (only when the card would
+            // hide the marker), instead of Android re-centering every tap.
+            moveOnMarkerPress={false}
+            // Stops route framing (and pinching) from zooming in closer than
+            // the Zoom in button can. No minimum is set, so the user can still
+            // pinch out as far as they like and use Re-center to come back.
+            maxZoomLevel={MAP_MAX_ZOOM_LEVEL}
+            onRegionChangeComplete={(region) => {
+              regionRef.current = region;
+            }}
+            onPress={(event) => {
+              // Tapping the map itself (not a marker) closes the card.
+              // The route view is only closed with its own Close buttons.
+              if (event.nativeEvent.action !== 'marker-press' && !routeRide) {
+                setSelectedSpotKey(null);
+              }
+            }}
+          >
+            {/* Route view: only this ride's two pins and the line between
+                them. The other markers come back when it closes. */}
+            {routeRide && (
               <Marker
-                // The color is part of the key so a pin is redrawn when it
-                // changes (native pins don't always pick up a new color).
-                key={`${spot.key}-${pinColor}`}
-                coordinate={spot.coordinate}
-                pinColor={pinColor}
-                // Above any nearby suggested-spot diamond.
-                zIndex={1}
-                onPress={() => setSelectedSpotKey(spot.key)}
-                // The gray "all full" pin differs only by color, so the
-                // label says it too.
-                accessibilityLabel={`${spot.label}: ${spot.rides.length} ride${
-                  spot.rides.length === 1 ? '' : 's'
-                }${allFull ? ', full' : ''}`}
+                key="route-pickup"
+                coordinate={routeRide.pickup}
+                pinColor={colors.rider}
+                title={routeRide.pickup.label}
+                description="Pickup"
+                accessibilityLabel={`Pickup: ${routeRide.pickup.label}`}
               />
-            );
-          })}
-        </MapView>
+            )}
+            {routeRide && (
+              <Marker
+                key="route-destination"
+                coordinate={routeRide.destinationPoint}
+                pinColor={colors.success}
+                title={routeRide.destinationPoint.label}
+                description="Destination"
+                accessibilityLabel={`Destination: ${routeRide.destinationPoint.label}`}
+              />
+            )}
+            {routeRide && route.status === 'road' && (
+              <Polyline
+                coordinates={route.coordinates}
+                strokeColor={colors.primary}
+                strokeWidth={5}
+                lineCap="round"
+                lineJoin="round"
+              />
+            )}
+            {/* Straight-line fallback: thin, pale and dashed so it can't be
+                mistaken for the solid blue road route. */}
+            {routeRide && route.status === 'unavailable' && (
+              <Polyline
+                coordinates={[routeRide.pickup, routeRide.destinationPoint]}
+                strokeColor={colors.text}
+                strokeWidth={3}
+                lineDashPattern={[10, 10]}
+              />
+            )}
 
-        {/* Status notes over the top of the map */}
-        <View style={styles.topOverlay} pointerEvents="box-none">
-          {routeRide ? null : isFirstLoad ? (
-            <View style={styles.pill}>
-              <ActivityIndicator size="small" color={colors.primary} />
-              <Text style={styles.pillText}>Loading rides…</Text>
+            {!routeRide &&
+              spots.map((spot) => {
+                const state = getSpotMarkerState(spot, selectedSpotKey);
+                return (
+                  <RideSpotMarker
+                    // The look is part of the key so the marker's frozen
+                    // image is redrawn when its state, count or palette
+                    // changes.
+                    key={`${spot.key}-${state}-${spot.rides.length}-${markerColorFor(state)}-${colors.markerOutline}`}
+                    spot={spot}
+                    state={state}
+                    onPress={() => handleSelectSpot(spot)}
+                  />
+                );
+              })}
+          </MapView>
+        )}
+
+        {!isWeb && statusOverlay}
+
+        {/* Map controls, top right, in both browsing and route view: zoom
+            in/out as one group, Re-center on its own below. */}
+        {!isWeb && (
+          <View style={styles.controls}>
+            <View style={styles.controlGroup}>
+              <MapControlButton
+                icon="add"
+                label="Zoom in"
+                onPress={() => handleZoom(ZOOM_IN_FACTOR)}
+              />
+              <View style={styles.controlDivider} />
+              <MapControlButton
+                icon="remove"
+                label="Zoom out"
+                onPress={() => handleZoom(ZOOM_OUT_FACTOR)}
+              />
             </View>
-          ) : spots.length === 0 ? (
+            <View style={[styles.controlGroup, styles.controlGroupGap]}>
+              <MapControlButton icon="locate" label="Re-center map" onPress={handleRecenter} />
+            </View>
+          </View>
+        )}
+
+        {/* Nothing to show: no ride on the board has a pickup spot. */}
+        {showEmpty && (
+          <View style={styles.emptyWrap} pointerEvents="box-none">
             <View style={styles.emptyCard}>
-              <Ionicons name="map-outline" size={22} color={colors.primary} />
+              <View style={styles.emptyIcon}>
+                <Ionicons name="map-outline" size={24} color={colors.primary} />
+              </View>
               <Text style={styles.emptyTitle}>No rides on the map yet</Text>
               <Text style={styles.emptyText}>
                 {offMapCount > 0
                   ? `${offMapCount} ride${offMapCount === 1 ? ' has' : 's have'} no pickup spot. Drivers can add one by editing their ride.`
                   : 'Rides appear here once a driver posts one with a pickup spot.'}
               </Text>
-              {suggestedSpots.length > 0 && (
-                <Text style={styles.emptyText}>
-                  Amber diamonds are suggested meeting spots, not rides.
-                </Text>
-              )}
               <AppButton
-                title="Browse Rides on Home"
+                title="Browse Rides"
+                icon="list-outline"
                 variant="secondary"
                 size="sm"
                 onPress={onGoHome}
                 style={styles.emptyButton}
               />
             </View>
-          ) : offMapCount > 0 ? (
-            <View style={styles.pill}>
-              <Ionicons name="information-circle" size={16} color={colors.textMuted} />
-              <Text style={styles.pillText}>
-                {offMapCount} more ride{offMapCount === 1 ? '' : 's'} without a pickup spot on Home
-              </Text>
-            </View>
-          ) : null}
+          </View>
+        )}
 
-          {/* Map key and the list of suggested spots. Browsing only. */}
-          {!routeRide && !isFirstLoad && suggestedSpots.length > 0 && (
-            <View style={styles.legendCard}>
-              <View
-                style={styles.legendRow}
-                accessible
-                accessibilityLabel="Map key: pin markers are rides. Diamond markers are suggested meeting spots, not rides."
-              >
-                <View style={styles.legendItem}>
-                  <Ionicons name="location" size={16} color={colors.primary} />
-                  <Text style={styles.legendText}>Rides</Text>
-                </View>
-                <View style={styles.legendItem}>
-                  <SuggestedDiamond size={10} />
-                  <Text style={styles.legendText}>Suggested spots</Text>
-                </View>
-              </View>
-
-              <Pressable
-                onPress={() => setIsSuggestedListOpen((open) => !open)}
-                accessibilityRole="button"
-                accessibilityLabel={`Suggested spots list, ${suggestedSpots.length} spot${
-                  suggestedSpots.length === 1 ? '' : 's'
-                }`}
-                accessibilityState={{ expanded: isSuggestedListOpen }}
-                hitSlop={6}
-                style={styles.listToggle}
-              >
-                <Text style={styles.listToggleText}>
-                  {isSuggestedListOpen ? 'Hide' : 'Show'} suggested spots ({suggestedSpots.length})
-                </Text>
-                <Ionicons
-                  name={isSuggestedListOpen ? 'chevron-up' : 'chevron-down'}
-                  size={16}
-                  color={colors.primary}
-                />
-              </Pressable>
-
-              {isSuggestedListOpen && (
-                <ScrollView style={styles.suggestedList} nestedScrollEnabled>
-                  {suggestedSpots.map((place) => {
-                    const isSelected = place.key === selectedSpotKey;
-                    return (
-                      <Pressable
-                        key={place.key}
-                        onPress={() => handleShowSuggestion(place)}
-                        accessibilityRole="button"
-                        accessibilityLabel={suggestedSpotLabel(place.label)}
-                        accessibilityHint="Shows this spot on the map."
-                        accessibilityState={{ selected: isSelected }}
-                        style={({ pressed }) => [
-                          styles.suggestedRow,
-                          isSelected && styles.suggestedRowSelected,
-                          pressed && styles.zoomButtonPressed,
-                        ]}
-                      >
-                        <SuggestedDiamond size={10} />
-                        <Text style={styles.suggestedRowText} numberOfLines={2}>
-                          {place.label}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </ScrollView>
-              )}
-            </View>
-          )}
-        </View>
-
-        {/* Zoom controls, top right, in both browsing and route view. The
-            status notes above are inset on the right so they never sit
-            underneath these. */}
-        <View style={styles.zoomControls}>
-          <MapControlButton icon="add" label="Zoom in" onPress={() => handleZoom(ZOOM_IN_FACTOR)} />
-          <MapControlButton
-            icon="remove"
-            label="Zoom out"
-            onPress={() => handleZoom(ZOOM_OUT_FACTOR)}
-          />
-          <MapControlButton icon="locate" label="Re-center map" onPress={handleRecenter} />
-        </View>
-
-        {/* Ride preview for the tapped pin */}
+        {/* Card for the selected spot */}
         {selectedSpot && !routeRide && (
-          <View style={styles.preview}>
-            <View style={styles.previewHeader}>
-              <Ionicons name="location" size={18} color={colors.rider} />
-              <View style={styles.previewTitleCol}>
-                <Text style={styles.previewTitle} numberOfLines={1}>
+          <View
+            style={[styles.card, cardMaxHeight !== undefined && { maxHeight: cardMaxHeight }]}
+            onLayout={(event) => {
+              const height = event.nativeEvent.layout.height;
+              previewCardHeightRef.current = height;
+              // Re-check once the real height is known, if it differs much
+              // from the height the marker was revealed for.
+              const used = revealedForHeightRef.current;
+              if (used === null || Math.abs(height - used) > CARD_HEIGHT_TOLERANCE) {
+                revealSpot(selectedSpot, height);
+              }
+            }}
+          >
+            <View style={styles.cardHeader}>
+              <View
+                style={[
+                  styles.cardDot,
+                  { backgroundColor: markerColorFor(selectedSpot.isFull ? 'full' : 'available') },
+                ]}
+              />
+              <View style={styles.cardTitleCol}>
+                <Text style={styles.cardTitle} numberOfLines={2}>
                   {selectedSpot.label}
                 </Text>
-                <Text style={styles.previewSub}>
+                <Text style={styles.cardSub}>
                   {selectedSpot.rides.length} ride{selectedSpot.rides.length === 1 ? '' : 's'} leaving
                   from here
                 </Text>
               </View>
-              <Pressable
-                onPress={() => setSelectedSpotKey(null)}
-                accessibilityRole="button"
-                accessibilityLabel="Close ride preview"
-                hitSlop={10}
-              >
-                <Ionicons name="close" size={22} color={colors.textMuted} />
-              </Pressable>
+              <CloseButton label="Close ride preview" onPress={() => setSelectedSpotKey(null)} />
             </View>
 
-            <ScrollView style={styles.previewList}>
+            <ScrollView style={styles.cardList}>
               {selectedSpot.rides.map((ride) => (
-                <View key={ride.id} style={styles.previewRide}>
-                  <View style={styles.previewRideTop}>
-                    <Avatar name={ride.name} role="driver" uri={ride.avatarUrl} size={36} />
-                    <View style={styles.previewRideText}>
-                      <Text style={styles.previewDestination} numberOfLines={1}>
+                <View key={ride.id} style={styles.cardRide}>
+                  <View style={styles.cardRideTop}>
+                    <Avatar name={ride.name} role="driver" uri={ride.avatarUrl} size={40} />
+                    <View style={styles.cardRideText}>
+                      <Text style={styles.cardDestination} numberOfLines={2}>
                         To {ride.destination}
                       </Text>
-                      <Text style={styles.previewMeta} numberOfLines={1}>
+                      <Text style={styles.cardMeta} numberOfLines={1}>
                         {ride.departureTime}
                       </Text>
-                      <Text style={styles.previewMeta} numberOfLines={1}>
+                      <Text style={styles.cardMeta} numberOfLines={1}>
                         Driver: {ride.name}
                       </Text>
+                      {/* Nearby spots that share a marker: say which one. */}
+                      {selectedSpot.labels.length > 1 && (
+                        <Text style={styles.cardMeta} numberOfLines={1}>
+                          From {ride.pickup.label}
+                        </Text>
+                      )}
                     </View>
                     <Badge
                       label={
@@ -540,26 +531,29 @@ export default function MapScreen({
                           ? 'Full'
                           : `${ride.seats} seat${ride.seats === 1 ? '' : 's'} left`
                       }
-                      tone={ride.seats === 0 ? 'danger' : 'driver'}
+                      tone={ride.seats === 0 ? 'muted' : 'driver'}
                     />
                   </View>
-                  <AppButton
-                    title="Open Ride Details"
-                    icon="arrow-forward"
-                    size="sm"
-                    onPress={() => onOpenRide(ride.id)}
-                    style={styles.previewButton}
-                  />
-                  {hasRoute(ride) ? (
+                  <View style={styles.cardActions}>
                     <AppButton
-                      title="View Route"
-                      icon="navigate-outline"
-                      variant="secondary"
+                      title="Open Ride Details"
+                      icon="arrow-forward"
                       size="sm"
-                      onPress={() => handleViewRoute(ride.id)}
-                      style={styles.routeButton}
+                      onPress={() => onOpenRide(ride.id)}
+                      style={styles.cardAction}
                     />
-                  ) : (
+                    {hasRoute(ride) && (
+                      <AppButton
+                        title="View Route"
+                        icon="navigate-outline"
+                        variant="secondary"
+                        size="sm"
+                        onPress={() => handleViewRoute(ride.id)}
+                        style={styles.cardAction}
+                      />
+                    )}
+                  </View>
+                  {!hasRoute(ride) && (
                     <Text style={styles.noRouteText}>
                       {ride.destinationPoint
                         ? 'This ride’s pickup spot and destination are the same place, so there is no route to show.'
@@ -572,133 +566,99 @@ export default function MapScreen({
           </View>
         )}
 
-        {/* Card for a selected suggested spot: no rides, no ride buttons. */}
-        {selectedSuggestion && !routeRide && (
-          <View style={styles.preview}>
-            <View style={styles.previewHeader}>
-              <SuggestedDiamond size={14} />
-              <View style={styles.previewTitleCol}>
-                <Text style={styles.previewTitle} numberOfLines={2}>
-                  {selectedSuggestion.label}
-                </Text>
-                <Text style={styles.previewSub}>Suggested meeting spot · no rides posted</Text>
-              </View>
-              <Pressable
-                onPress={() => setSelectedSpotKey(null)}
-                accessibilityRole="button"
-                accessibilityLabel="Close suggested spot"
-                hitSlop={10}
-              >
-                <Ionicons name="close" size={22} color={colors.textMuted} />
-              </Pressable>
-            </View>
-            <Text style={styles.suggestedBody}>
-              No rides are leaving from here right now. This campus landmark is one drivers can
-              choose as a pickup when they post a ride. It is not a confirmed ride or an official
-              SMU pickup area.
-            </Text>
-            <AppButton
-              title="Browse Rides on Home"
-              variant="secondary"
-              size="sm"
-              onPress={onGoHome}
-              style={styles.previewButton}
-            />
-          </View>
-        )}
-
         {/* Route card for the ride whose route is showing */}
         {routeRide && (
           <View
-            style={styles.preview}
+            style={[styles.card, cardMaxHeight !== undefined && { maxHeight: cardMaxHeight }]}
             onLayout={(event) => {
               routeCardHeightRef.current = event.nativeEvent.layout.height;
             }}
           >
-            <View style={styles.previewHeader}>
+            <View style={styles.cardHeader}>
               <Ionicons name="navigate" size={18} color={colors.primary} />
-              <View style={styles.previewTitleCol}>
-                <Text style={styles.previewTitle} numberOfLines={1}>
+              <View style={styles.cardTitleCol}>
+                <Text style={styles.cardTitle} numberOfLines={1}>
                   Route
                 </Text>
-                <Text style={styles.previewSub} numberOfLines={1}>
+                <Text style={styles.cardSub} numberOfLines={1}>
                   {routeRide.name}’s ride · {routeRide.departureTime}
                 </Text>
               </View>
-              <Pressable
-                onPress={handleCloseRoute}
-                accessibilityRole="button"
-                accessibilityLabel="Close route"
-                hitSlop={10}
-              >
-                <Ionicons name="close" size={22} color={colors.textMuted} />
-              </Pressable>
+              <CloseButton label="Close route" onPress={handleCloseRoute} />
             </View>
 
-            <View style={styles.routeStops}>
-              <RouteLine
-                pickup={routeRide.pickup.label}
-                destination={routeRide.destinationPoint.label}
-                compact
-              />
-              {/* The pin marks the preset place; what the driver typed may
-                  be worded differently, so both are shown when they differ. */}
-              {!isSameText(routeRide.destination, routeRide.destinationPoint.label) && (
-                <Text style={styles.routeTyped} numberOfLines={2}>
-                  Driver’s description: {routeRide.destination}
-                </Text>
-              )}
-            </View>
-
-            {route.status === 'loading' && (
-              <View style={styles.routeLoading}>
-                <ActivityIndicator size="small" color={colors.primary} />
-                <Text style={styles.routeLoadingText}>Finding the driving route…</Text>
+            <ScrollView style={styles.cardList}>
+              <View style={styles.routeStops}>
+                <RouteLine
+                  pickup={routeRide.pickup.label}
+                  destination={routeRide.destinationPoint.label}
+                  compact
+                />
+                {/* The pin marks the preset place; what the driver typed may
+                    be worded differently, so both are shown when they differ. */}
+                {!isSameText(routeRide.destination, routeRide.destinationPoint.label) && (
+                  <Text style={styles.routeTyped} numberOfLines={2}>
+                    Driver’s description: {routeRide.destination}
+                  </Text>
+                )}
               </View>
-            )}
 
-            {route.status === 'road' && (
-              <View>
-                <View style={styles.routeFacts}>
-                  <Ionicons name="car-sport" size={18} color={colors.primary} />
-                  <Text style={styles.routeFactsText}>
-                    {formatMiles(route.distanceMeters)} · about{' '}
-                    {formatDriveTime(route.durationSeconds)} drive
+              {route.status === 'loading' && (
+                <View style={styles.routeLoading}>
+                  <ActivityIndicator size="small" color={colors.primary} />
+                  <Text style={styles.routeLoadingText}>Finding the driving route…</Text>
+                </View>
+              )}
+
+              {route.status === 'road' && (
+                <View>
+                  <View style={styles.routeFacts}>
+                    <Ionicons name="car-sport" size={18} color={colors.primary} />
+                    <Text style={styles.routeFactsText}>
+                      {formatMiles(route.distanceMeters)} · about{' '}
+                      {formatDriveTime(route.durationSeconds)} drive
+                    </Text>
+                  </View>
+                  <Text style={styles.routeCredit}>
+                    Drive time is an estimate and doesn’t include live traffic. Route data ©
+                    OpenStreetMap contributors, routed by OSRM.
                   </Text>
                 </View>
-                <Text style={styles.routeCredit}>
-                  Drive time is an estimate and doesn’t include live traffic. Route data ©
-                  OpenStreetMap contributors, routed by OSRM.
-                </Text>
-              </View>
-            )}
+              )}
 
-            {route.status === 'unavailable' && (
-              <View>
-                <Notice
-                  tone="warning"
-                  message={`Driving route unavailable right now. The dashed line is a straight line between the two pins (${formatMiles(
-                    straightLineMeters(routeRide.pickup, routeRide.destinationPoint)
-                  )}), not driving directions.`}
-                  style={styles.routeNotice}
-                />
-                <AppButton
-                  title="Try Again"
-                  icon="refresh"
-                  variant="secondary"
-                  size="sm"
-                  onPress={() => setRouteAttempt((attempt) => attempt + 1)}
-                />
-              </View>
-            )}
+              {route.status === 'unavailable' && (
+                <View>
+                  <Notice
+                    tone="warning"
+                    message={
+                      isWeb
+                        ? `Driving route unavailable right now. The two spots are ${formatMiles(
+                            straightLineMeters(routeRide.pickup, routeRide.destinationPoint)
+                          )} apart in a straight line, which is not a driving distance.`
+                        : `Driving route unavailable right now. The dashed line is a straight line between the two pins (${formatMiles(
+                            straightLineMeters(routeRide.pickup, routeRide.destinationPoint)
+                          )}), not driving directions.`
+                    }
+                    style={styles.routeNotice}
+                  />
+                  <AppButton
+                    title="Try Again"
+                    icon="refresh"
+                    variant="secondary"
+                    size="sm"
+                    onPress={() => setRouteAttempt((attempt) => attempt + 1)}
+                  />
+                </View>
+              )}
+            </ScrollView>
 
-            <View style={styles.routeActions}>
+            <View style={styles.cardActions}>
               <AppButton
                 title="Ride Details"
                 icon="arrow-forward"
                 size="sm"
                 onPress={() => onOpenRide(routeRide.id)}
-                style={styles.routeAction}
+                style={styles.cardAction}
               />
               <AppButton
                 title="Close Route"
@@ -706,12 +666,37 @@ export default function MapScreen({
                 variant="secondary"
                 size="sm"
                 onPress={handleCloseRoute}
-                style={styles.routeAction}
+                style={styles.cardAction}
               />
             </View>
           </View>
         )}
       </View>
+    </View>
+  );
+}
+
+// The compact map key: what each marker color means. One screen-reader
+// element, since the dots alone mean nothing when read out.
+function MapKey() {
+  return (
+    <View
+      style={styles.keyCard}
+      accessible
+      accessibilityLabel="Map key: blue markers have seats available. Gray markers are full. Teal is the selected pickup spot."
+    >
+      <KeyItem color={markerColorFor('available')} label="Seats open" />
+      <KeyItem color={markerColorFor('full')} label="Full" />
+      <KeyItem color={markerColorFor('selected')} label="Selected" />
+    </View>
+  );
+}
+
+function KeyItem({ color, label }) {
+  return (
+    <View style={styles.keyItem}>
+      <View style={[styles.keyDot, { backgroundColor: color }]} />
+      <Text style={styles.keyText}>{label}</Text>
     </View>
   );
 }
@@ -723,53 +708,67 @@ function MapControlButton({ icon, label, onPress }) {
       accessibilityRole="button"
       accessibilityLabel={label}
       hitSlop={4}
-      style={({ pressed }) => [styles.zoomButton, pressed && styles.zoomButtonPressed]}
+      style={({ pressed }) => [styles.controlButton, pressed && styles.controlButtonPressed]}
     >
       <Ionicons name={icon} size={20} color={colors.text} />
     </Pressable>
   );
 }
 
-// The suggested-spot shape: an amber square turned 45° into a diamond, with
-// a light border so it stands out on the map in both themes. Plain views,
-// no icon font, so it draws reliably inside a native marker.
-function SuggestedDiamond({ size = SUGGESTED_DIAMOND_SIZE, isSelected = false }) {
+function CloseButton({ label, onPress }) {
   return (
-    <View
-      testID="suggested-diamond"
-      style={[
-        styles.diamond,
-        { width: size, height: size },
-        isSelected && styles.diamondSelected,
-      ]}
-    />
+    <Pressable
+      onPress={onPress}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      hitSlop={10}
+      style={({ pressed }) => [styles.closeButton, pressed && styles.controlButtonPressed]}
+    >
+      <Ionicons name="close" size={20} color={colors.textMuted} />
+    </Pressable>
   );
 }
 
-// One suggested spot on the map. Centered on the landmark (unlike a pin,
-// which points at it) and drawn below the ride pins.
-function SuggestedSpotMarker({ place, isSelected, onPress }) {
-  const [isDrawing, setIsDrawing] = useState(true);
-  useEffect(() => {
-    const timer = setTimeout(() => setIsDrawing(false), SUGGESTED_MARKER_DRAW_MS);
-    return () => clearTimeout(timer);
-  }, []);
-
-  const size = isSelected ? SUGGESTED_DIAMOND_SIZE + 6 : SUGGESTED_DIAMOND_SIZE;
+// Web only: the spots as a list, since there is no map to draw them on.
+// Same order, colors and screen-reader labels as the markers.
+function WebSpotList({ spots, selectedSpotKey, onSelect, hidden }) {
+  if (hidden) return null;
   return (
-    <Marker
-      coordinate={place.coordinate}
-      anchor={{ x: 0.5, y: 0.5 }}
-      zIndex={0}
-      tracksViewChanges={isDrawing}
-      onPress={onPress}
-      accessibilityLabel={suggestedSpotLabel(place.label)}
-    >
-      {/* Padding keeps the turned corners inside the marker's image. */}
-      <View style={styles.diamondMarkerWrap}>
-        <SuggestedDiamond size={size} isSelected={isSelected} />
-      </View>
-    </Marker>
+    <ScrollView contentContainerStyle={styles.webList}>
+      <Notice
+        tone="info"
+        message="The interactive map is in the Android and iOS app. In the browser, pickup spots with posted rides are listed here."
+        style={styles.webNotice}
+      />
+      {spots.map((spot) => {
+        const state = getSpotMarkerState(spot, selectedSpotKey);
+        const count = spot.rides.length;
+        return (
+          <Pressable
+            key={spot.key}
+            onPress={() => onSelect(spot)}
+            accessibilityRole="button"
+            accessibilityLabel={spotAccessibilityLabel(spot)}
+            accessibilityState={{ selected: state === 'selected' }}
+            style={({ pressed }) => [
+              styles.webRow,
+              state === 'selected' && styles.webRowSelected,
+              pressed && styles.controlButtonPressed,
+            ]}
+          >
+            <View style={[styles.keyDot, styles.webDot, { backgroundColor: markerColorFor(state) }]} />
+            <View style={styles.webRowText}>
+              <Text style={styles.webRowTitle}>{spot.label}</Text>
+              <Text style={styles.cardMeta}>
+                {count} ride{count === 1 ? '' : 's'}
+                {spot.isFull ? ' · Full' : ''}
+              </Text>
+            </View>
+            <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
+          </Pressable>
+        );
+      })}
+    </ScrollView>
   );
 }
 
@@ -793,6 +792,7 @@ const styles = createThemedStyles(() => ({
   },
   padded: {
     paddingHorizontal: gutter,
+    paddingBottom: spacing.sm,
   },
   mapWrap: {
     flex: 1,
@@ -804,46 +804,104 @@ const styles = createThemedStyles(() => ({
   topOverlay: {
     position: 'absolute',
     top: spacing.md,
-    left: gutter,
-    // Leaves room for the zoom controls on the right.
-    right: spacing.md + ZOOM_BUTTON_SIZE + spacing.sm,
-    alignItems: 'center',
+    left: spacing.md,
+    // Leaves room for the controls on the right.
+    right: spacing.md + CONTROL_SIZE + spacing.md,
+    alignItems: 'flex-start',
+    gap: spacing.sm,
   },
-  zoomControls: {
+  // No controls on the web list, and the note sits above the list instead.
+  topOverlayWeb: {
+    position: 'relative',
+    top: 0,
+    left: 0,
+    right: 0,
+    paddingHorizontal: spacing.md,
+    paddingTop: spacing.md,
+  },
+  controls: {
     position: 'absolute',
     top: spacing.md,
     right: spacing.md,
-    gap: spacing.sm,
   },
-  zoomButton: {
-    width: ZOOM_BUTTON_SIZE,
-    height: ZOOM_BUTTON_SIZE,
-    borderRadius: radius.pill,
+  controlGroup: {
+    backgroundColor: colors.surface,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    overflow: 'hidden',
+    ...shadow.card,
+  },
+  controlGroupGap: {
+    marginTop: spacing.sm,
+  },
+  controlDivider: {
+    height: 1,
+    backgroundColor: colors.border,
+  },
+  controlButton: {
+    width: CONTROL_SIZE,
+    height: CONTROL_SIZE,
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-    ...shadow.card,
   },
-  zoomButtonPressed: {
+  controlButtonPressed: {
     opacity: 0.7,
   },
   pill: {
     flexDirection: 'row',
     alignItems: 'center',
+    maxWidth: '100%',
     backgroundColor: colors.surface,
     borderRadius: radius.pill,
     borderWidth: 1,
     borderColor: colors.borderStrong,
-    paddingVertical: spacing.sm,
-    paddingHorizontal: 14,
+    paddingVertical: spacing.sm - 2,
+    paddingHorizontal: spacing.md,
     ...shadow.card,
   },
   pillText: {
     ...typography.caption,
     color: colors.text,
     marginLeft: spacing.sm,
+    flexShrink: 1,
+  },
+  keyCard: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    maxWidth: '100%',
+    columnGap: spacing.md,
+    rowGap: spacing.xs,
+    backgroundColor: colors.surface,
+    borderRadius: radius.pill,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    paddingVertical: spacing.sm - 2,
+    paddingHorizontal: spacing.md,
+    ...shadow.card,
+  },
+  keyItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  keyDot: {
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+    borderWidth: 1,
+    borderColor: colors.markerOutline,
+  },
+  keyText: {
+    ...typography.caption,
+    color: colors.text,
+  },
+  emptyWrap: {
+    ...StyleSheet.absoluteFillObject,
+    justifyContent: 'center',
+    paddingHorizontal: gutter,
   },
   emptyCard: {
     alignItems: 'center',
@@ -851,112 +909,36 @@ const styles = createThemedStyles(() => ({
     borderRadius: radius.lg,
     borderWidth: 1,
     borderColor: colors.borderStrong,
-    padding: spacing.lg,
+    paddingVertical: spacing.xxl,
+    paddingHorizontal: spacing.xl,
     ...shadow.card,
+  },
+  emptyIcon: {
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    backgroundColor: colors.primarySoft,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: spacing.md,
   },
   emptyTitle: {
     ...typography.title,
     color: colors.text,
-    marginTop: spacing.sm,
+    textAlign: 'center',
   },
   emptyText: {
-    ...typography.label,
+    ...typography.body,
     color: colors.textMuted,
     textAlign: 'center',
-    lineHeight: 19,
+    lineHeight: 21,
     marginTop: spacing.xs,
   },
   emptyButton: {
-    marginTop: spacing.md,
+    marginTop: spacing.lg,
+    paddingHorizontal: spacing.xl,
   },
-  legendCard: {
-    alignSelf: 'center',
-    marginTop: spacing.sm,
-    maxWidth: '100%',
-    backgroundColor: colors.surface,
-    borderRadius: radius.md,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-    paddingVertical: spacing.sm,
-    paddingHorizontal: spacing.md,
-    ...shadow.card,
-  },
-  legendRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    alignItems: 'center',
-    columnGap: spacing.md,
-    rowGap: spacing.xs,
-  },
-  legendItem: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  legendText: {
-    ...typography.caption,
-    color: colors.text,
-  },
-  listToggle: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-    marginTop: spacing.xs,
-    paddingVertical: spacing.xs,
-  },
-  listToggleText: {
-    ...typography.label,
-    color: colors.primary,
-    flexShrink: 1,
-  },
-  suggestedList: {
-    maxHeight: 200,
-    marginTop: spacing.xs,
-  },
-  suggestedRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-    minHeight: 44,
-    paddingHorizontal: spacing.xs,
-    borderTopWidth: 1,
-    borderTopColor: colors.border,
-  },
-  suggestedRowSelected: {
-    backgroundColor: colors.pendingSoft,
-  },
-  suggestedRowText: {
-    ...typography.label,
-    color: colors.text,
-    flexShrink: 1,
-  },
-  suggestedBody: {
-    ...typography.label,
-    color: colors.textMuted,
-    lineHeight: 19,
-    marginTop: spacing.md,
-  },
-  // `suggested` and `markerOutline` match the old amber and white/navy in
-  // the normal palettes; High Contrast gives a black (Light) or white (Dark)
-  // outline so the diamond stands out on the map tiles.
-  diamond: {
-    transform: [{ rotate: '45deg' }],
-    backgroundColor: colors.suggested,
-    borderWidth: 2,
-    borderColor: colors.markerOutline,
-    borderRadius: 2,
-  },
-  // The outline is already black/white in High Contrast, so the selected
-  // one turns blue there (it is also drawn larger).
-  diamondSelected: {
-    borderColor: isHighContrast() ? colors.primary : colors.text,
-  },
-  diamondMarkerWrap: {
-    padding: 6,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  preview: {
+  card: {
     position: 'absolute',
     left: spacing.md,
     right: spacing.md,
@@ -965,59 +947,80 @@ const styles = createThemedStyles(() => ({
     borderRadius: radius.lg,
     borderWidth: 1,
     borderColor: colors.borderStrong,
-    padding: spacing.lg,
+    paddingHorizontal: spacing.lg,
+    paddingTop: spacing.md,
+    paddingBottom: spacing.lg,
     ...shadow.card,
   },
-  previewHeader: {
+  cardHeader: {
     flexDirection: 'row',
     alignItems: 'center',
+    paddingBottom: spacing.md,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border,
   },
-  previewTitleCol: {
+  cardDot: {
+    width: 12,
+    height: 12,
+    borderRadius: 6,
+  },
+  cardTitleCol: {
     flex: 1,
-    marginLeft: spacing.sm,
-    marginRight: spacing.sm,
+    marginHorizontal: spacing.sm,
   },
-  previewTitle: {
+  cardTitle: {
     ...typography.title,
     color: colors.text,
   },
-  previewSub: {
+  cardSub: {
     ...typography.caption,
     color: colors.textMuted,
     marginTop: 2,
   },
-  previewList: {
-    maxHeight: 250,
+  closeButton: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.surfaceRaised,
   },
-  previewRide: {
-    borderTopWidth: 1,
-    borderTopColor: colors.border,
-    marginTop: spacing.md,
+  // Shrinks (and scrolls) when the card reaches its height limit.
+  cardList: {
+    flexGrow: 0,
+    flexShrink: 1,
+  },
+  cardRide: {
     paddingTop: spacing.md,
   },
-  previewRideTop: {
+  cardRideTop: {
     flexDirection: 'row',
     alignItems: 'center',
   },
-  previewRideText: {
+  cardRideText: {
     flex: 1,
     marginLeft: spacing.md,
     marginRight: spacing.sm,
   },
-  previewDestination: {
+  cardDestination: {
     ...typography.bodyStrong,
     color: colors.text,
   },
-  previewMeta: {
+  cardMeta: {
     ...typography.caption,
     color: colors.textMuted,
     marginTop: 2,
   },
-  previewButton: {
+  // Side by side, wrapping onto two lines when the text is large.
+  cardActions: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.sm,
     marginTop: spacing.md,
   },
-  routeButton: {
-    marginTop: spacing.sm,
+  cardAction: {
+    flexGrow: 1,
+    flexBasis: 140,
   },
   noRouteText: {
     ...typography.caption,
@@ -1026,9 +1029,6 @@ const styles = createThemedStyles(() => ({
     marginTop: spacing.sm,
   },
   routeStops: {
-    borderTopWidth: 1,
-    borderTopColor: colors.border,
-    marginTop: spacing.md,
     paddingTop: spacing.md,
   },
   routeTyped: {
@@ -1059,7 +1059,7 @@ const styles = createThemedStyles(() => ({
   },
   routeCredit: {
     ...typography.caption,
-    color: colors.textFaint,
+    color: colors.textMuted,
     lineHeight: 17,
     marginTop: spacing.xs,
   },
@@ -1067,12 +1067,40 @@ const styles = createThemedStyles(() => ({
     marginTop: spacing.md,
     marginBottom: spacing.sm,
   },
-  routeActions: {
-    flexDirection: 'row',
-    gap: spacing.sm,
-    marginTop: spacing.md,
+  webList: {
+    padding: spacing.md,
+    paddingBottom: spacing.xxxl * 4,
   },
-  routeAction: {
+  webNotice: {
+    marginBottom: spacing.md,
+  },
+  webRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    minHeight: 56,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    marginBottom: spacing.sm,
+    backgroundColor: colors.surface,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  webRowSelected: {
+    borderColor: colors.rider,
+    backgroundColor: colors.riderSoft,
+  },
+  webDot: {
+    width: 14,
+    height: 14,
+    borderRadius: 7,
+  },
+  webRowText: {
     flex: 1,
+    marginHorizontal: spacing.md,
+  },
+  webRowTitle: {
+    ...typography.bodyStrong,
+    color: colors.text,
   },
 }));

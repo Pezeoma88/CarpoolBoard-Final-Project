@@ -512,7 +512,7 @@ const styles = createThemedStyles(() => ({
   },
   emptyText: {
     ...typography.label,
-    color: colors.textFaint,
+    color: colors.textMuted,
     marginBottom: spacing.xl,
   },
   personCard: {
