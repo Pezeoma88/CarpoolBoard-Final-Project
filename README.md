@@ -126,6 +126,9 @@ CarpoolBoard was demonstrated at the Fall 2026 Creative Computation Showcase at 
 
 A separate demonstration version was developed using sample data, allowing visitors to explore the application's functionality without creating real transportation arrangements.
 
+CarpoolBoard Showcase Demo Web App
+https://carpoolboard--6ejvjfi53w.expo.app/
+
 ## Project Status
 
 **Completed — December 2026**
